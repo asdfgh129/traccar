@@ -9,4 +9,7 @@
     <entry key='database.user'>sa</entry>
     <entry key='database.password' />
 
+    <!-- TraceOne sealed UDP protocol; point to a copy of the relay keys.json file -->
+    <!-- <entry key='traceone.config'>/opt/traccar/conf/sealed-keys.json</entry> -->
+
 </properties>

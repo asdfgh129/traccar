@@ -253,6 +253,7 @@ import org.traccar.protocol.TopinProtocol;
 import org.traccar.protocol.TotemProtocol;
 import org.traccar.protocol.Tr20Protocol;
 import org.traccar.protocol.Tr900Protocol;
+import org.traccar.protocol.TraceOneProtocol;
 import org.traccar.protocol.TrackboxProtocol;
 import org.traccar.protocol.TrakMateProtocol;
 import org.traccar.protocol.TramigoProtocol;
@@ -360,6 +361,7 @@ public final class ProtocolConfig {
         put(NoranProtocol.class, 5053);
         put(M2mProtocol.class, 5054);
         put(OsmAndProtocol.class, 5055);
+        put(TraceOneProtocol.class, 5055);
         put(EasyTrackProtocol.class, 5056);
         put(GpsMarkerProtocol.class, 5057);
         put(KhdProtocol.class, 5058);

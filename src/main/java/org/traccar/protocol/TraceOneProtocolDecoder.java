@@ -22,6 +22,8 @@ import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.traccar.Protocol;
 import org.traccar.config.Keys;
 
@@ -36,11 +38,14 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(TraceOneProtocolDecoder.class);
 
     private static final byte[] MAGIC = {'U', 'I'};
     private static final byte VERSION = 1;
@@ -49,8 +54,13 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
     private static final int TAG_LENGTH = 16;
     private static final int MAX_PACKET_LENGTH = 512;
     private static final long TIMESTAMP_WINDOW = 120_000;
+    private static final long DEDUPLICATE_WINDOW = 600_000;
+    private static final int MAX_SEEN_PACKETS = 10_000;
+    private static final long WARNING_INTERVAL = 60_000;
 
     private final Map<Integer, byte[]> keys = new ConcurrentHashMap<>();
+    private final Map<String, Long> seenPackets = new ConcurrentHashMap<>();
+    private final AtomicLong lastWarning = new AtomicLong();
 
     public TraceOneProtocolDecoder(Protocol protocol) {
         super(protocol);
@@ -61,6 +71,7 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
         super.init();
         String path = getConfig().getString(Keys.PROTOCOL_CONFIG.withPrefix(getProtocolName()));
         if (path == null || path.isEmpty()) {
+            LOGGER.warn("TraceOne key configuration is not set; all TraceOne packets will be ignored");
             return;
         }
         try {
@@ -92,6 +103,7 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
         int keyId = Byte.toUnsignedInt(data[3]);
         byte[] key = keys.get(keyId);
         if (key == null || key.length != 32) {
+            warnThrottled("Unknown TraceOne key id: " + keyId, null);
             return null;
         }
 
@@ -99,19 +111,60 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
         for (int i = 4; i < 12; i++) {
             timestamp = (timestamp << 8) | (data[i] & 0xffL);
         }
-        if (Math.abs(System.currentTimeMillis() - timestamp) > TIMESTAMP_WINDOW) {
+        long delta = System.currentTimeMillis() - timestamp;
+        if (delta > TIMESTAMP_WINDOW || delta < -TIMESTAMP_WINDOW) {
             return null;
         }
         byte[] nonce = Arrays.copyOfRange(data, 12, 12 + NONCE_LENGTH);
-        byte[] ciphertext = Arrays.copyOfRange(data, HEADER_LENGTH, data.length);
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_LENGTH * 8, nonce));
-        cipher.updateAAD(Arrays.copyOfRange(data, 0, HEADER_LENGTH));
-        String query = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+        String packetKey = keyId + ":" + Base64.getEncoder().encodeToString(nonce);
+        if (isDuplicate(packetKey)) {
+            return null;
+        }
+        try {
+            byte[] ciphertext = Arrays.copyOfRange(data, HEADER_LENGTH, data.length);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_LENGTH * 8, nonce));
+            cipher.updateAAD(Arrays.copyOfRange(data, 0, HEADER_LENGTH));
+            String query = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
 
-        DefaultFullHttpRequest request = new DefaultFullHttpRequest(
-                HttpVersion.HTTP_1_1, HttpMethod.GET, "/?" + query, Unpooled.EMPTY_BUFFER);
-        return super.decode(channel, remoteAddress, request);
+            DefaultFullHttpRequest request = new DefaultFullHttpRequest(
+                    HttpVersion.HTTP_1_1, HttpMethod.GET, "/?" + query, Unpooled.EMPTY_BUFFER);
+            return super.decode(channel, remoteAddress, request);
+        } catch (Exception error) {
+            warnThrottled("Invalid TraceOne packet", error);
+            return null;
+        }
+    }
+
+    private boolean isDuplicate(String packetKey) {
+        long now = System.currentTimeMillis();
+        if (seenPackets.size() > MAX_SEEN_PACKETS) {
+            seenPackets.entrySet().removeIf(entry -> now - entry.getValue() > DEDUPLICATE_WINDOW);
+            if (seenPackets.size() > MAX_SEEN_PACKETS) {
+                seenPackets.clear();
+            }
+        }
+        Long previous = seenPackets.putIfAbsent(packetKey, now);
+        if (previous == null) {
+            return false;
+        }
+        if (now - previous < DEDUPLICATE_WINDOW) {
+            return true;
+        }
+        seenPackets.put(packetKey, now);
+        return false;
+    }
+
+    private void warnThrottled(String message, Throwable error) {
+        long now = System.currentTimeMillis();
+        long previous = lastWarning.get();
+        if (now - previous >= WARNING_INTERVAL && lastWarning.compareAndSet(previous, now)) {
+            if (error != null) {
+                LOGGER.warn(message, error);
+            } else {
+                LOGGER.warn(message);
+            }
+        }
     }
 
     @Override

@@ -31,6 +31,7 @@ import jakarta.json.Json;
 import jakarta.json.JsonObject;
 import java.io.StringReader;
 import java.net.SocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,6 +60,7 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
     private static final long WARNING_INTERVAL = 60_000;
 
     private final Map<Integer, byte[]> keys = new ConcurrentHashMap<>();
+    private final Map<Integer, String> deviceIds = new ConcurrentHashMap<>();
     private final Map<String, Long> seenPackets = new ConcurrentHashMap<>();
     private final AtomicLong lastWarning = new AtomicLong();
 
@@ -80,6 +82,10 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
                 int keyId = Integer.parseInt(entry.getKey());
                 JsonObject item = entry.getValue().asJsonObject();
                 keys.put(keyId, Base64.getDecoder().decode(item.getString("key")));
+                String uniqueId = item.containsKey("uniqueId") ? item.getString("uniqueId") : null;
+                if (uniqueId != null && !uniqueId.isEmpty()) {
+                    deviceIds.put(keyId, uniqueId);
+                }
             }
         } catch (Exception error) {
             throw new RuntimeException("Failed to load TraceOne keys from " + path, error);
@@ -126,6 +132,17 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_LENGTH * 8, nonce));
             cipher.updateAAD(Arrays.copyOfRange(data, 0, HEADER_LENGTH));
             String query = new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
+            String expectedId = deviceIds.get(keyId);
+            if (expectedId != null) {
+                String deviceId = queryParameter(query, "id");
+                if (deviceId == null) {
+                    deviceId = queryParameter(query, "deviceid");
+                }
+                if (!expectedId.equals(deviceId)) {
+                    warnThrottled("TraceOne device id does not match key binding", null);
+                    return null;
+                }
+            }
 
             DefaultFullHttpRequest request = new DefaultFullHttpRequest(
                     HttpVersion.HTTP_1_1, HttpMethod.GET, "/?" + query, Unpooled.EMPTY_BUFFER);
@@ -134,6 +151,25 @@ public class TraceOneProtocolDecoder extends OsmAndProtocolDecoder {
             warnThrottled("Invalid TraceOne packet", error);
             return null;
         }
+    }
+
+    private static String queryParameter(String query, String name) {
+        for (String part : query.split("&")) {
+            int separator = part.indexOf('=');
+            String key = separator >= 0 ? part.substring(0, separator) : part;
+            if (!key.equalsIgnoreCase(name)) {
+                continue;
+            }
+            if (separator < 0) {
+                return "";
+            }
+            try {
+                return URLDecoder.decode(part.substring(separator + 1), StandardCharsets.UTF_8);
+            } catch (Exception error) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private boolean isDuplicate(String packetKey) {
